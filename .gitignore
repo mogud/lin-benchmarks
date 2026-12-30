@@ -1,0 +1,20 @@
+# Build artifacts & benchmark outputs
+build/
+out/
+*.exe
+*.out
+*.obj
+*.o
+*.pdb
+*.json
+
+# Python cache
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
