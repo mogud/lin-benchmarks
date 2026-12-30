@@ -1,6 +1,6 @@
 # lin-benchmarks
 
-A standalone, reproducible cross-language benchmark suite comparing 1:1 equivalent implementations across **Lin** (GC + `@NoGc`), **Cangjie**, **Go**, **Rust**, and **C# (.NET 10 NativeAOT)**.
+A standalone, reproducible cross-language benchmark suite comparing 1:1 equivalent implementations across **Lin** (GC + `@NoGc`), **Cangjie** (plus optional self-hosted **`cjcj`**), **Go**, **Rust**, and **C# (.NET 10 NativeAOT)**.
 
 All 15 benchmarks enforce identical algorithmic workloads and verify deterministic anti-DCE checksums (returning exit code `0` on exact match and non-zero on mismatch).
 
@@ -44,7 +44,7 @@ lin-benchmarks/
 To keep cross-language comparisons transparent and honest, differences in what each language ships in its base standard library are documented explicitly:
 
 - **Lin**: All 15 benchmarks use Lin's built-in `core.*` and `std.*` libraries (`std.json`, `std.crypto`, M:N `spawn`/`Channel`, zero third-party dependencies).
-- **Cangjie**: Base SDK (`std.*`) does not include `stdx` (`stdx.encoding.json`, `stdx.crypto.*`) by default. Accordingly, `cangjie/json.cj` and `cangjie/crypto.cj` are zero-dependency pure-Cangjie software implementations (RFC 8259 DOM parser/serializer; FIPS 180-4 SHA-256, T-table AES-128/256-GCM, and RFC 8439 ChaCha20-Poly1305); the other 13 benchmarks use `std.*` directly (`spawn` coroutines, `ArrayBlockingQueue`, `std.net`, `std.fs`).
+- **Cangjie** (and optional **`cjcj`**): Base SDK (`std.*`) does not include `stdx` (`stdx.encoding.json`, `stdx.crypto.*`) by default. Accordingly, `cangjie/json.cj` and `cangjie/crypto.cj` are zero-dependency pure-Cangjie software implementations (RFC 8259 DOM parser/serializer; FIPS 180-4 SHA-256, T-table AES-128/256-GCM, and RFC 8439 ChaCha20-Poly1305); the other 13 benchmarks use `std.*` directly (`spawn` coroutines, `ArrayBlockingQueue`, `std.net`, `std.fs`). The optional `cjcj` column compiles the exact same `cangjie/*.cj` sources in an isolated SDK environment, probes the strongest supported optimization flags automatically, and records `N/A (<reason>)` for any benchmark unsupported by that `cjcj` build without altering `cangjie/*.cj`.
 - **Go**: All 15 benchmarks are zero-dependency standard library implementations (`encoding/json`, `crypto/sha256`, `crypto/aes`, `crypto/cipher.NewGCM`, goroutines + channels). Because Go's standard library does not include `golang.org/x/crypto/chacha20poly1305`, `go/crypto.go` embeds a zero-dependency pure-Go RFC 8439 ChaCha20-Poly1305 implementation.
 - **Rust**: 13 benchmarks are single-file pure `std` programs compiled directly with `rustc` (`chan_ring.rs` and `sched_contention.rs` use OS threads via `std::thread` + `std::sync::mpsc::sync_channel`, transparently reflecting pure-`std` OS thread scheduling vs M:N runtimes). Because Rust `std` has no built-in JSON or crypto modules, `rust/json.rs` and `rust/crypto.rs` are built via `rust/crates_bench/Cargo.toml` using the standard ecosystem crates (`serde_json`, `sha2`, `aes-gcm`, `chacha20poly1305`).
 - **C# (.NET 10 NativeAOT)**: All 15 benchmarks are standalone zero-NuGet NativeAOT projects using built-in .NET 10 BCL APIs (`System.Threading.Channels`, `ThreadPool` `Task`, reflection-free `System.Text.Json.JsonDocument`/`Utf8JsonWriter`, and built-in `SHA256`, `AesGcm`, `ChaCha20Poly1305`).
@@ -57,6 +57,7 @@ The harness records exact compiler versions at runtime and compiles every langua
 |---|---|---|
 | **`lin`** / **`lin_nogc`** | `--lin`, `$LIN_BIN`, or `lin` on `PATH` | `lin build --opt speed --cpu native --no-cache` |
 | **`cangjie`** | `--cjc`, `$CANGJIE_HOME/bin/cjc`, or `cjc` on `PATH` | `cjc -O2 --experimental --target-cpu native` |
+| **`cjcj`** *(optional)* | `--cjcj` or `$CJCJ_HOME` (auto-skipped if unset) | Auto-probed best supported flags (prefers `-O2 --experimental --target-cpu native`, falls back to `-O2`), reusing `cangjie/*.cj` |
 | **`go`** | `--go` or `go` on `PATH` | `GOAMD64=v3 go build` (on x86-64; default on other arches) |
 | **`rust`** | `--rustc`, `--cargo`, or `PATH` | `rustc -C opt-level=3 -C target-cpu=native -C codegen-units=1` (`cargo build --release` + `RUSTFLAGS="-C target-cpu=native"` for `json`/`crypto`) |
 | **`csharp_aot`** | `--dotnet` or `dotnet` on `PATH` | `dotnet publish -c Release -r <rid>` (`PublishAot=true`, `OptimizationPreference=Speed`, `IlcInstructionSet=native`) |
@@ -77,10 +78,10 @@ Run a subset of benchmarks or languages:
 python3 scripts/run_benchmarks.py --only fib,matmul,json,crypto --langs lin,go,rust,csharp_aot --runs 3
 ```
 
-Point to custom toolchain locations explicitly:
+Point to custom toolchain locations explicitly (including optional `cjcj`):
 
 ```bash
-python3 scripts/run_benchmarks.py --lin /path/to/lin --cjc /path/to/cjc --include-nogc --runs 5 --json out/results.json
+python3 scripts/run_benchmarks.py --lin /path/to/lin --cjc /path/to/cjc --cjcj /path/to/cjcj --include-nogc --runs 5 --json out/results.json
 ```
 
 ## Methodology & Contributions

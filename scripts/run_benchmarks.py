@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-platform benchmark runner for lin-benchmarks (Lin, Cangjie, Go, Rust, C# NativeAOT).
+"""Cross-platform benchmark runner for lin-benchmarks (Lin, Cangjie, cjcj, Go, Rust, C# NativeAOT).
 
 Discovers installed toolchains automatically via CLI flags, environment variables,
 or PATH (zero hardcoded local paths), builds each benchmark with documented release
@@ -20,6 +20,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -59,7 +60,13 @@ NOGC_BENCHMARKS = {
 
 RUST_CARGO_BENCHMARKS = {"json", "crypto"}
 
-ALL_LANGS = ["lin", "lin_nogc", "cangjie", "go", "rust", "csharp_aot"]
+ALL_LANGS = ["lin", "lin_nogc", "cangjie", "cjcj", "go", "rust", "csharp_aot"]
+
+TOLERATE_FAILURE_LANGS = {"cjcj"}
+
+RUN_TIMEOUT_SECONDS = 180
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 if IS_WINDOWS:
@@ -91,6 +98,10 @@ def _which_candidate(explicit: str | None, env_var: str | None, exe_name: str) -
         p = Path(os.path.abspath(os.path.expanduser(explicit)))
         if p.is_file():
             return p
+        if p.is_dir():
+            cand = p / "bin" / f"{exe_name}{EXE_SUFFIX}"
+            if cand.is_file():
+                return cand
         found = shutil.which(explicit)
         return Path(os.path.abspath(found)) if found else None
     if env_var:
@@ -104,6 +115,39 @@ def _which_candidate(explicit: str | None, env_var: str | None, exe_name: str) -
                 return cand
     found = shutil.which(exe_name)
     return Path(os.path.abspath(found)) if found else None
+
+
+def _which_cjcj(explicit: str | None) -> Path | None:
+    """Discover optional cjcj compiler via --cjcj, $CJCJ_HOME, or `cjcj` on PATH.
+
+    Never falls back to `cjc` on PATH so it cannot collide with standard Cangjie.
+    """
+    candidates: list[str] = []
+    if explicit:
+        candidates.append(explicit)
+    else:
+        env_val = os.environ.get("CJCJ_HOME", "").strip()
+        if env_val:
+            candidates.append(env_val)
+
+    for raw in candidates:
+        p = Path(os.path.abspath(os.path.expanduser(raw)))
+        if p.is_file():
+            return p
+        if p.is_dir():
+            for exe_name in ("cjcj", "cjc"):
+                cand = p / "bin" / f"{exe_name}{EXE_SUFFIX}"
+                if cand.is_file():
+                    return cand
+        found = shutil.which(raw)
+        if found:
+            return Path(os.path.abspath(found))
+
+    if not explicit and not os.environ.get("CJCJ_HOME", "").strip():
+        found = shutil.which("cjcj")
+        if found:
+            return Path(os.path.abspath(found))
+    return None
 
 
 def _run_stdout(cmd: list[str], env: dict[str, str] | None = None) -> str:
@@ -129,20 +173,71 @@ def _run_version(cmd: list[str], env: dict[str, str] | None = None) -> str:
     return lines[0] if lines else "unknown"
 
 
-def _cangjie_env(cjc_path: Path) -> dict[str, str]:
+def _is_under_dir(entry: str, root: Path) -> bool:
+    if not entry:
+        return False
+    try:
+        ep = Path(os.path.abspath(os.path.expanduser(entry))).resolve()
+        rp = root.resolve()
+        return ep == rp or rp in ep.parents
+    except Exception:
+        return False
+
+
+def _filter_path_list(raw: str, exclude_roots: list[Path]) -> list[str]:
+    items = [x for x in raw.split(os.pathsep) if x]
+    if not exclude_roots:
+        return items
+    return [x for x in items if not any(_is_under_dir(x, r) for r in exclude_roots)]
+
+
+def _resolve_cj_home(cjc_path: Path, home_env_var: str) -> Path:
+    derived_home = cjc_path.resolve().parent.parent
+    env_home_raw = os.environ.get(home_env_var, "").strip()
+    if (derived_home / "runtime").is_dir() or (derived_home / "bin").is_dir():
+        return derived_home
+    if env_home_raw:
+        return Path(env_home_raw).expanduser().resolve()
+    return derived_home
+
+
+def _cangjie_env(
+    cjc_path: Path,
+    home_env_var: str = "CANGJIE_HOME",
+    other_home_env_vars: tuple[str, ...] = ("CJCJ_HOME",),
+    exclude_homes: list[Path] | None = None,
+) -> dict[str, str]:
     env = os.environ.copy()
-    cj_home_env = env.get("CANGJIE_HOME", "").strip()
-    cj_home = Path(cj_home_env).expanduser().resolve() if cj_home_env else cjc_path.resolve().parent.parent
+    cj_home = _resolve_cj_home(cjc_path, home_env_var)
+
     if cj_home.is_dir():
         env["CANGJIE_HOME"] = str(cj_home)
+
+    exclude_roots: list[Path] = []
+    for raw_root in (exclude_homes or []):
+        rp = raw_root.resolve()
+        if rp.is_dir() and rp != cj_home and rp not in exclude_roots:
+            exclude_roots.append(rp)
+    for other_var in other_home_env_vars:
+        other_raw = os.environ.get(other_var, "").strip()
+        if not other_raw:
+            continue
+        other_p = Path(os.path.abspath(os.path.expanduser(other_raw))).resolve()
+        if other_p.is_file():
+            other_p = other_p.parent.parent
+        if other_p.is_dir() and other_p != cj_home and other_p not in exclude_roots:
+            exclude_roots.append(other_p)
+
     lib_dirs: list[str] = []
-    rt_lib_root = cj_home / "runtime" / "lib"
-    if rt_lib_root.is_dir():
-        for child in sorted(rt_lib_root.iterdir()):
-            if child.is_dir():
-                lib_dirs.append(str(child))
+    for sub in ("runtime/lib", "lib"):
+        sub_root = cj_home / sub
+        if sub_root.is_dir():
+            for child in sorted(sub_root.iterdir()):
+                if child.is_dir():
+                    lib_dirs.append(str(child))
     for extra in (
         cj_home / "bin",
+        cj_home / "tools" / "bin",
         cj_home / "tools" / "lib",
         cj_home / "third_party" / "llvm" / "bin",
     ):
@@ -150,14 +245,54 @@ def _cangjie_env(cjc_path: Path) -> dict[str, str]:
             lib_dirs.append(str(extra))
     if lib_dirs:
         if IS_WINDOWS:
-            env["PATH"] = os.pathsep.join(lib_dirs + [env.get("PATH", "")])
+            existing = _filter_path_list(env.get("PATH", ""), exclude_roots)
+            env["PATH"] = os.pathsep.join(lib_dirs + existing)
         elif IS_MACOS:
-            prev = env.get("DYLD_LIBRARY_PATH", "")
-            env["DYLD_LIBRARY_PATH"] = os.pathsep.join(lib_dirs + ([prev] if prev else []))
+            existing_path = _filter_path_list(env.get("PATH", ""), exclude_roots)
+            env["PATH"] = os.pathsep.join([str(cj_home / "bin")] + existing_path)
+            existing_lib = _filter_path_list(env.get("DYLD_LIBRARY_PATH", ""), exclude_roots)
+            env["DYLD_LIBRARY_PATH"] = os.pathsep.join(lib_dirs + existing_lib)
         else:
-            prev = env.get("LD_LIBRARY_PATH", "")
-            env["LD_LIBRARY_PATH"] = os.pathsep.join(lib_dirs + ([prev] if prev else []))
+            existing_path = _filter_path_list(env.get("PATH", ""), exclude_roots)
+            env["PATH"] = os.pathsep.join([str(cj_home / "bin")] + existing_path)
+            existing_lib = _filter_path_list(env.get("LD_LIBRARY_PATH", ""), exclude_roots)
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(lib_dirs + existing_lib)
     return env
+
+
+def _probe_cjcj_flags(cjcj_path: Path, env: dict[str, str]) -> list[str]:
+    """Probe the strongest optimization flag combination supported by this cjcj build."""
+    candidates: list[list[str]] = [
+        ["-O2", "--experimental", "--target-cpu", "native"],
+        ["-O2", "--target-cpu", "native"],
+        ["-O2", "--experimental"],
+        ["-O2"],
+        [],
+    ]
+    with tempfile.TemporaryDirectory(prefix="lin_bench_cjcj_probe_") as tmp:
+        tmp_dir = Path(tmp)
+        src = tmp_dir / "probe.cj"
+        out = tmp_dir / f"probe{EXE_SUFFIX}"
+        src.write_text("main(): Int64 {\n    return 0\n}\n", encoding="utf-8", newline="\n")
+        for flags in candidates:
+            if out.exists():
+                out.unlink()
+            try:
+                cp = subprocess.run(
+                    [str(cjcj_path), *flags, str(src), "-o", str(out)],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
+                )
+            except Exception:
+                continue
+            if cp.returncode == 0 and out.is_file():
+                return flags
+    return []
 
 
 def _go_env() -> dict[str, str]:
@@ -226,13 +361,38 @@ def _discover_toolchains(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
             }
 
     cjc_path = _which_candidate(args.cjc, "CANGJIE_HOME", "cjc")
+    cjcj_path = _which_cjcj(args.cjcj)
+    cjc_home = _resolve_cj_home(cjc_path, "CANGJIE_HOME") if cjc_path else None
+    cjcj_home = _resolve_cj_home(cjcj_path, "CJCJ_HOME") if cjcj_path else None
+
     if cjc_path:
-        cj_env = _cangjie_env(cjc_path)
+        cj_env = _cangjie_env(
+            cjc_path,
+            home_env_var="CANGJIE_HOME",
+            other_home_env_vars=("CJCJ_HOME",),
+            exclude_homes=[cjcj_home] if cjcj_home else None,
+        )
         toolchains["cangjie"] = {
             "bin": cjc_path,
             "version": _run_version([str(cjc_path), "--version"], env=cj_env),
             "flags": "-O2 --experimental --target-cpu native",
             "env": cj_env,
+        }
+
+    if cjcj_path:
+        cjcj_env = _cangjie_env(
+            cjcj_path,
+            home_env_var="CJCJ_HOME",
+            other_home_env_vars=("CANGJIE_HOME",),
+            exclude_homes=[cjc_home] if cjc_home else None,
+        )
+        cjcj_flag_list = _probe_cjcj_flags(cjcj_path, cjcj_env)
+        toolchains["cjcj"] = {
+            "bin": cjcj_path,
+            "version": _run_version([str(cjcj_path), "--version"], env=cjcj_env),
+            "flag_list": cjcj_flag_list,
+            "flags": " ".join(cjcj_flag_list) if cjcj_flag_list else "(default)",
+            "env": cjcj_env,
         }
 
     go_path = _which_candidate(args.go, None, "go")
@@ -284,7 +444,7 @@ def _source_for(lang: str, bench: str) -> Path | None:
         if not nogc_name:
             return None
         p = REPO_ROOT / "lin" / f"{nogc_name}.lin"
-    elif lang == "cangjie":
+    elif lang in ("cangjie", "cjcj"):
         p = REPO_ROOT / "cangjie" / f"{bench}.cj"
     elif lang == "go":
         p = REPO_ROOT / "go" / f"{bench}.go"
@@ -331,6 +491,14 @@ def _build_binary(
             "--experimental",
             "--target-cpu",
             "native",
+            str(src),
+            "-o",
+            str(out_exe),
+        ]
+    elif lang == "cjcj":
+        cmd = [
+            bin_path,
+            *tc["flag_list"],
             str(src),
             "-o",
             str(out_exe),
@@ -548,7 +716,60 @@ def _verify_output(bench: str, out: str) -> None:
                 raise RuntimeError(f"crypto digest/tag mismatch ({pat}): {out.strip()}")
 
 
-def _run_once(bench: str, exe: Path, env: dict[str, str]) -> dict[str, Any]:
+def _summarize_error(phase: str, err_text: str) -> str:
+    clean = ANSI_ESCAPE_RE.sub("", err_text)
+    m_to = re.search(r"timed out after (\d+)s", clean, re.IGNORECASE)
+    if m_to:
+        return f"{phase}: timeout (>{m_to.group(1)}s)"
+
+    lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+    picked = ""
+    if phase == "build":
+        for ln in lines:
+            low = ln.lower()
+            if low.startswith("error:") or ": error:" in low or "undefined reference" in low or "fatal error" in low:
+                picked = ln
+                break
+        if not picked:
+            for ln in lines:
+                if not ln.startswith("Build failed") and not ln.startswith("cmd:"):
+                    picked = ln
+                    break
+    elif phase == "run":
+        for i, ln in enumerate(lines):
+            low = ln.lower()
+            if low in ("an exception has occurred:", "stdout:", "stderr:") or low.startswith("execution failed for "):
+                continue
+            if (
+                "exception" in low
+                or "panic" in low
+                or "checksum" in low
+                or "mismatch" in low
+                or "missing " in low
+                or "error" in low
+                or (i > 0 and lines[i - 1].lower() == "an exception has occurred:")
+            ):
+                picked = ln
+                break
+        if not picked:
+            for ln in lines:
+                if not ln.startswith("Execution failed for ") and ln.lower() not in ("stdout:", "stderr:"):
+                    picked = ln
+                    break
+    if not picked:
+        picked = lines[0] if lines else "unknown error"
+    picked = re.sub(r"\s+", " ", picked).replace("|", "/")
+    if len(picked) > 56:
+        picked = picked[:53].rstrip() + "..."
+    return f"{phase}: {picked}"
+
+
+def _run_once(
+    bench: str,
+    exe: Path,
+    env: dict[str, str],
+    timeout_s: int = RUN_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
     rss_bytes = 0
     if IS_WINDOWS:
         proc = subprocess.Popen(
@@ -560,7 +781,12 @@ def _run_once(bench: str, exe: Path, env: dict[str, str]) -> dict[str, Any]:
             errors="replace",
             env=env,
         )
-        out, err = proc.communicate()
+        try:
+            out, err = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise RuntimeError(f"Execution timed out after {timeout_s}s for {bench}")
         rc = proc.returncode
         pmc = _ProcessMemoryCounters()
         pmc.cb = ctypes.sizeof(_ProcessMemoryCounters)
@@ -642,7 +868,13 @@ def _run_once(bench: str, exe: Path, env: dict[str, str]) -> dict[str, Any]:
     return rec
 
 
-def _format_cell(bench: str, runs: list[dict[str, Any]] | None) -> str:
+def _format_cell(
+    bench: str,
+    runs: list[dict[str, Any]] | None,
+    failure: dict[str, str] | None = None,
+) -> str:
+    if failure:
+        return f"N/A ({failure['reason']})"
     if not runs:
         return "—"
     med_rss = statistics.median([r["peak_rss_mib"] for r in runs])
@@ -668,6 +900,7 @@ def _render_markdown(
     toolchains: dict[str, dict[str, Any]],
     benchmarks: list[str],
     results: dict[str, dict[str, list[dict[str, Any]]]],
+    failures: dict[str, dict[str, dict[str, str]]],
     runs: int,
     warmup: int,
 ) -> str:
@@ -689,18 +922,26 @@ def _render_markdown(
     lines.append(header)
     lines.append(sep)
     for b in benchmarks:
-        row = [b] + [_format_cell(b, results.get(b, {}).get(lang)) for lang in active_langs]
+        row = [b] + [
+            _format_cell(b, results.get(b, {}).get(lang), failures.get(b, {}).get(lang))
+            for lang in active_langs
+        ]
         lines.append("| " + " | ".join(row) + " |")
     return "\n".join(lines)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Build, verify, and benchmark Lin / Cangjie / Go / Rust / C# NativeAOT."
+        description="Build, verify, and benchmark Lin / Cangjie / cjcj / Go / Rust / C# NativeAOT."
     )
     p.add_argument("--lin", default=None, help="Path to lin compiler executable (default: $LIN_BIN or PATH)")
     p.add_argument("--lin-cpu", default="native", help="Lin --cpu profile (default: native, auto-fallbacks on older lin)")
     p.add_argument("--cjc", default=None, help="Path to cjc compiler executable (default: $CANGJIE_HOME/bin/cjc or PATH)")
+    p.add_argument(
+        "--cjcj",
+        default=None,
+        help="Path to optional cjcj compiler executable or SDK home (default: $CJCJ_HOME; auto-skipped if unset)",
+    )
     p.add_argument("--go", default=None, help="Path to go executable (default: PATH)")
     p.add_argument("--rustc", default=None, help="Path to rustc executable (default: PATH)")
     p.add_argument("--cargo", default=None, help="Path to cargo executable (default: PATH or alongside rustc)")
@@ -709,7 +950,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument(
         "--langs",
         default=None,
-        help="Comma-separated subset of languages (lin,lin_nogc,cangjie,go,rust,csharp_aot)",
+        help="Comma-separated subset of languages (lin,lin_nogc,cangjie,cjcj,go,rust,csharp_aot)",
     )
     p.add_argument(
         "--only",
@@ -727,6 +968,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--json",
         default=str(REPO_ROOT / "out" / "results.json"),
         help="Path to write detailed JSON results (default: out/results.json; pass 'none' to skip)",
+    )
+    p.add_argument(
+        "--run-timeout",
+        type=int,
+        default=RUN_TIMEOUT_SECONDS,
+        help=f"Per-run execution timeout in seconds (default: {RUN_TIMEOUT_SECONDS})",
     )
     p.add_argument(
         "--keep-build",
@@ -778,6 +1025,7 @@ def main(argv: list[str]) -> int:
 
     build_dir = REPO_ROOT / "build"
     results: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    failures: dict[str, dict[str, dict[str, str]]] = {}
 
     try:
         for bench in benchmarks:
@@ -787,27 +1035,66 @@ def main(argv: list[str]) -> int:
                 if src is None:
                     continue
                 print(f"[build] {lang:10s} {bench} ...", flush=True)
-                compiled[lang] = _build_binary(lang, bench, src, toolchains[lang], build_dir)
+                try:
+                    compiled[lang] = _build_binary(lang, bench, src, toolchains[lang], build_dir)
+                except Exception as exc:
+                    if lang not in TOLERATE_FAILURE_LANGS:
+                        raise
+                    reason = _summarize_error("build", str(exc))
+                    failures.setdefault(bench, {})[lang] = {
+                        "phase": "build",
+                        "reason": reason,
+                        "detail": ANSI_ESCAPE_RE.sub("", str(exc)),
+                    }
+                    print(f"[warn]  {lang:10s} {bench} -> N/A ({reason})", flush=True)
 
             results[bench] = {lang: [] for lang in compiled}
 
             for _ in range(args.warmup):
-                for lang, exe in compiled.items():
-                    _ = _run_once(bench, exe, toolchains[lang]["env"])
+                for lang in list(compiled.keys()):
+                    exe = compiled[lang]
+                    try:
+                        _ = _run_once(bench, exe, toolchains[lang]["env"], timeout_s=args.run_timeout)
+                    except Exception as exc:
+                        if lang not in TOLERATE_FAILURE_LANGS:
+                            raise
+                        reason = _summarize_error("run", str(exc))
+                        failures.setdefault(bench, {})[lang] = {
+                            "phase": "run",
+                            "reason": reason,
+                            "detail": ANSI_ESCAPE_RE.sub("", str(exc)),
+                        }
+                        results[bench].pop(lang, None)
+                        compiled.pop(lang, None)
+                        print(f"[warn]  {lang:10s} {bench} -> N/A ({reason})", flush=True)
 
             for _ in range(args.runs):
-                for lang, exe in compiled.items():
-                    rec = _run_once(bench, exe, toolchains[lang]["env"])
-                    results[bench][lang].append(rec)
+                for lang in list(compiled.keys()):
+                    exe = compiled[lang]
+                    try:
+                        rec = _run_once(bench, exe, toolchains[lang]["env"], timeout_s=args.run_timeout)
+                        results[bench][lang].append(rec)
+                    except Exception as exc:
+                        if lang not in TOLERATE_FAILURE_LANGS:
+                            raise
+                        reason = _summarize_error("run", str(exc))
+                        failures.setdefault(bench, {})[lang] = {
+                            "phase": "run",
+                            "reason": reason,
+                            "detail": ANSI_ESCAPE_RE.sub("", str(exc)),
+                        }
+                        results[bench].pop(lang, None)
+                        compiled.pop(lang, None)
+                        print(f"[warn]  {lang:10s} {bench} -> N/A ({reason})", flush=True)
 
-        md = _render_markdown(active_langs, toolchains, benchmarks, results, args.runs, args.warmup)
+        md = _render_markdown(active_langs, toolchains, benchmarks, results, failures, args.runs, args.warmup)
         print()
         print(md, flush=True)
 
         if args.json and args.json.lower() != "none":
             json_path = Path(args.json)
             json_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
+            payload: dict[str, Any] = {
                 "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                 "host": {
                     "system": platform.system(),
@@ -823,6 +1110,8 @@ def main(argv: list[str]) -> int:
                 },
                 "benchmarks": results,
             }
+            if failures:
+                payload["failures"] = failures
             json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8", newline="\n")
             print(f"\n[info] Wrote JSON report: {json_path}", flush=True)
     finally:
