@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Cross-platform benchmark runner for lin-benchmarks (Lin, Cangjie, Go, Rust).
+"""Cross-platform benchmark runner for lin-benchmarks (Lin, Cangjie, Go, Rust, C# NativeAOT).
 
 Discovers installed toolchains automatically via CLI flags, environment variables,
 or PATH (zero hardcoded local paths), builds each benchmark with documented release
-flags, verifies exit code == 0 and anti-DCE checksums, measures elapsed time and
-peak RSS across interleaved rounds, and emits a Markdown summary table plus JSON.
+flags into a temporary build directory (leaving source trees clean of bin/obj/target),
+verifies exit code == 0 and anti-DCE checksums, measures elapsed time and peak RSS
+across interleaved rounds, and emits a Markdown summary table plus JSON details.
 """
 
 from __future__ import annotations
@@ -37,6 +38,13 @@ CORE_BENCHMARKS = [
     "gc_graph",
     "file_io",
     "tcp_echo",
+    "fannkuch",
+    "nbody",
+    "chan_ring",
+    "sched_contention",
+    "map_str",
+    "json",
+    "crypto",
 ]
 
 NOGC_BENCHMARKS = {
@@ -44,9 +52,14 @@ NOGC_BENCHMARKS = {
     "sieve": "sieve_nogc",
     "matmul": "matmul_nogc",
     "binary_trees": "binary_trees_nogc",
+    "fannkuch": "fannkuch_nogc",
+    "nbody": "nbody_nogc",
+    "chan_ring": "chan_ring_nogc",
 }
 
-ALL_LANGS = ["lin", "lin_nogc", "cangjie", "go", "rust"]
+RUST_CARGO_BENCHMARKS = {"json", "crypto"}
+
+ALL_LANGS = ["lin", "lin_nogc", "cangjie", "go", "rust", "csharp_aot"]
 
 
 if IS_WINDOWS:
@@ -93,7 +106,7 @@ def _which_candidate(explicit: str | None, env_var: str | None, exe_name: str) -
     return Path(os.path.abspath(found)) if found else None
 
 
-def _run_version(cmd: list[str], env: dict[str, str] | None = None) -> str:
+def _run_stdout(cmd: list[str], env: dict[str, str] | None = None) -> str:
     try:
         cp = subprocess.run(
             cmd,
@@ -105,10 +118,15 @@ def _run_version(cmd: list[str], env: dict[str, str] | None = None) -> str:
             env=env,
             timeout=15,
         )
-        lines = [ln.strip() for ln in cp.stdout.splitlines() if ln.strip()]
-        return lines[0] if lines else "unknown"
-    except Exception as exc:
-        return f"unknown ({exc})"
+        return cp.stdout
+    except Exception:
+        return ""
+
+
+def _run_version(cmd: list[str], env: dict[str, str] | None = None) -> str:
+    out = _run_stdout(cmd, env=env)
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    return lines[0] if lines else "unknown"
 
 
 def _cangjie_env(cjc_path: Path) -> dict[str, str]:
@@ -153,27 +171,27 @@ def _go_env() -> dict[str, str]:
 def _lin_cpu_profile(lin_path: Path, requested: str) -> str:
     if requested != "native":
         return requested
-    help_text = _run_version([str(lin_path), "build", "--help"])
-    # Check full help output for '--cpu' support of 'native' (0.23+ supports native; 0.22 uses x86-64-v3).
-    try:
-        cp = subprocess.run(
-            [str(lin_path), "build", "--help"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-        )
-        full_help = cp.stdout
-    except Exception:
-        full_help = help_text
+    full_help = _run_stdout([str(lin_path), "build", "--help"])
     if re.search(r"--cpu[^\n]*\bnative\b", full_help):
         return "native"
     arch = platform.machine().lower()
     if arch in ("x86_64", "amd64"):
         return "x86-64-v3"
     return "baseline"
+
+
+def _dotnet_rid(dotnet_path: Path) -> str:
+    info = _run_stdout([str(dotnet_path), "--info"])
+    m = re.search(r"^\s*RID:\s*([A-Za-z0-9._-]+)\s*$", info, re.MULTILINE)
+    if m:
+        return m.group(1)
+    arch = platform.machine().lower()
+    arch_tag = "arm64" if arch in ("arm64", "aarch64") else "x64"
+    if IS_WINDOWS:
+        return f"win-{arch_tag}"
+    if IS_MACOS:
+        return f"osx-{arch_tag}"
+    return f"linux-{arch_tag}"
 
 
 def _discover_toolchains(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
@@ -184,8 +202,6 @@ def _discover_toolchains(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
         ver = _run_version([str(lin_path), "--version"])
         lin_cpu = _lin_cpu_profile(lin_path, args.lin_cpu)
         lin_env = os.environ.copy()
-        # If running an in-tree dev compiler (<repo>/.lin/bin/lin), set LIN_TOOLCHAIN=local
-        # only when not explicitly set by the caller.
         if (
             "LIN_TOOLCHAIN" not in lin_env
             and lin_path.parent.name == "bin"
@@ -232,10 +248,28 @@ def _discover_toolchains(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
 
     rustc_path = _which_candidate(args.rustc, None, "rustc")
     if rustc_path:
+        cargo_path = _which_candidate(args.cargo, None, "cargo")
+        if not cargo_path:
+            sib = rustc_path.parent / f"cargo{EXE_SUFFIX}"
+            if sib.is_file():
+                cargo_path = sib
         toolchains["rust"] = {
             "bin": rustc_path,
+            "cargo": cargo_path,
             "version": _run_version([str(rustc_path), "--version"]),
             "flags": "-C opt-level=3 -C target-cpu=native -C codegen-units=1",
+            "env": os.environ.copy(),
+        }
+
+    dotnet_path = _which_candidate(args.dotnet, None, "dotnet")
+    if dotnet_path:
+        ver = _run_version([str(dotnet_path), "--version"])
+        rid = args.dotnet_rid or _dotnet_rid(dotnet_path)
+        toolchains["csharp_aot"] = {
+            "bin": dotnet_path,
+            "rid": rid,
+            "version": f".NET {ver} NativeAOT ({rid})",
+            "flags": "PublishAot=true OptimizationPreference=Speed IlcInstructionSet=native",
             "env": os.environ.copy(),
         }
 
@@ -256,6 +290,8 @@ def _source_for(lang: str, bench: str) -> Path | None:
         p = REPO_ROOT / "go" / f"{bench}.go"
     elif lang == "rust":
         p = REPO_ROOT / "rust" / f"{bench}.rs"
+    elif lang == "csharp_aot":
+        p = REPO_ROOT / "csharp" / bench / f"{bench}.csproj"
     else:
         return None
     return p if p.is_file() else None
@@ -303,18 +339,65 @@ def _build_binary(
         cwd = REPO_ROOT / "go"
         cmd = [bin_path, "build", "-o", str(out_exe), src.name]
     elif lang == "rust":
+        if bench in RUST_CARGO_BENCHMARKS:
+            cargo_bin = tc.get("cargo")
+            manifest = REPO_ROOT / "rust" / "crates_bench" / "Cargo.toml"
+            if not cargo_bin or not manifest.is_file():
+                raise RuntimeError(
+                    f"Rust crate benchmark '{bench}' requires cargo and rust/crates_bench/Cargo.toml"
+                )
+            cargo_target = build_dir / "rust_cargo_target"
+            env = tc["env"].copy()
+            prev_flags = env.get("RUSTFLAGS", "").strip()
+            env["RUSTFLAGS"] = (prev_flags + " -C target-cpu=native").strip()
+            cmd = [
+                str(cargo_bin),
+                "build",
+                "--release",
+                "--manifest-path",
+                str(manifest),
+                "--bin",
+                bench,
+                "--target-dir",
+                str(cargo_target),
+            ]
+            out_exe = cargo_target / "release" / f"{bench}{EXE_SUFFIX}"
+        else:
+            cmd = [
+                bin_path,
+                "-C",
+                "opt-level=3",
+                "-C",
+                "target-cpu=native",
+                "-C",
+                "codegen-units=1",
+                str(src),
+                "-o",
+                str(out_exe),
+            ]
+    elif lang == "csharp_aot":
+        pub_dir = build_dir / "csharp_pub" / bench
+        obj_dir = build_dir / "csharp_obj" / bench
+        bin_dir = build_dir / "csharp_bin" / bench
+        pub_dir.mkdir(parents=True, exist_ok=True)
+        obj_dir.mkdir(parents=True, exist_ok=True)
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        obj_prop = obj_dir.as_posix().rstrip("/") + "/"
+        bin_prop = bin_dir.as_posix().rstrip("/") + "/"
         cmd = [
             bin_path,
-            "-C",
-            "opt-level=3",
-            "-C",
-            "target-cpu=native",
-            "-C",
-            "codegen-units=1",
+            "publish",
             str(src),
+            "-c",
+            "Release",
+            "-r",
+            tc["rid"],
             "-o",
-            str(out_exe),
+            str(pub_dir),
+            f"-p:BaseIntermediateOutputPath={obj_prop}",
+            f"-p:BaseOutputPath={bin_prop}",
         ]
+        out_exe = pub_dir / f"{bench}{EXE_SUFFIX}"
     else:
         raise ValueError(f"Unsupported language: {lang}")
 
@@ -334,6 +417,23 @@ def _build_binary(
             f"cmd: {' '.join(cmd)}\n{cp.stdout}"
         )
     return out_exe
+
+
+def _expected_worksteal_sum(n_procs: int, waves: int = 128, batch: int = 48) -> int:
+    mask64 = (1 << 64) - 1
+    sign_bit = 1 << 63
+    total = 0
+    for w in range(waves):
+        w_base = w * 10000
+        for p in range(n_procs):
+            base = w_base + p * batch
+            for j in range(batch):
+                seed = base + j
+                x_u = (seed * 6364136223846793005 + 1442695040888963407) & mask64
+                x_s = x_u - (1 << 64) if (x_u & sign_bit) else x_u
+                x_s ^= x_s >> 17
+                total += (x_s & 0xFFFF) + 1
+    return total
 
 
 def _verify_output(bench: str, out: str) -> None:
@@ -390,6 +490,62 @@ def _verify_output(bench: str, out: str) -> None:
             and re.search(r"\bchecksum=2613977680\b", out)
         ):
             raise RuntimeError(f"tcp_echo checksum mismatch: {out.strip()}")
+    elif bench == "fannkuch":
+        if not (
+            re.search(r"\bchecksum=73196\b", out)
+            and re.search(r"\bmax_flips=38\b", out)
+        ):
+            raise RuntimeError(f"fannkuch checksum mismatch: {out.strip()}")
+    elif bench == "nbody":
+        m0 = re.search(r"\be0=([+-]?[0-9]+(?:\.[0-9]+)?)", out)
+        m1 = re.search(r"\be1=([+-]?[0-9]+(?:\.[0-9]+)?)", out)
+        if not m0 or not m1:
+            raise RuntimeError(f"nbody missing energies: {out.strip()}")
+        e0 = float(m0.group(1))
+        e1 = float(m1.group(1))
+        if abs(e0 - (-0.169075163828524)) > 1e-11 or abs(e1 - (-0.169083133978919)) > 1e-11:
+            raise RuntimeError(f"nbody energy mismatch (e0={e0}, e1={e1}): {out.strip()}")
+    elif bench == "chan_ring":
+        if not (
+            re.search(r"\bnodes=100\b", out)
+            and re.search(r"\bhops=100000\b", out)
+            and re.search(r"\bfinal=0\b", out)
+        ):
+            raise RuntimeError(f"chan_ring checksum mismatch: {out.strip()}")
+    elif bench == "sched_contention":
+        mp = re.search(r"\bprocs=(\d+)\s+worksteal_ms=\d+\s+sum=(\d+)", out)
+        mpp = re.search(r"\bchan_pingpong_ms=\d+\s+sum=(\d+)", out)
+        my = re.search(r"\byield_storm_ms=\d+\s+sum=(\d+)", out)
+        if not mp or not mpp or not my:
+            raise RuntimeError(f"sched_contention missing phase lines: {out.strip()}")
+        n_procs = int(mp.group(1))
+        fan_sum = int(mp.group(2))
+        pp_sum = int(mpp.group(1))
+        yld_sum = int(my.group(1))
+        exp_fan = _expected_worksteal_sum(n_procs)
+        exp_pp = n_procs * (24000 * 23999 + 24000) + n_procs * (n_procs - 1) * 24000
+        exp_yld = (n_procs * 4) * 25000 * 7 // 2
+        if fan_sum != exp_fan or pp_sum != exp_pp or yld_sum != exp_yld:
+            raise RuntimeError(
+                f"sched_contention checksum mismatch (procs={n_procs}, "
+                f"fan={fan_sum}/{exp_fan}, pp={pp_sum}/{exp_pp}, yld={yld_sum}/{exp_yld})"
+            )
+    elif bench == "map_str":
+        if not re.search(r"\bchecksum=59957699496\b", out):
+            raise RuntimeError(f"map_str checksum mismatch: {out.strip()}")
+    elif bench == "json":
+        if not re.search(r"\bchecksum=1745113832\b", out):
+            raise RuntimeError(f"json checksum mismatch: {out.strip()}")
+    elif bench == "crypto":
+        expected = [
+            r"\bdigest=245e4be432961dc68bda4234abed2f922aff97629469db646108ef964b651491\b",
+            r"\btag=065f3b51cd8a0fd09d53b4221d93cbfa\b",
+            r"\btag=c4a4d20dad9e18f2ab46e1ecd0742adc\b",
+            r"\btag=53293565f11fd3725d96832b2a9fcb88\b",
+        ]
+        for pat in expected:
+            if not re.search(pat, out):
+                raise RuntimeError(f"crypto digest/tag mismatch ({pat}): {out.strip()}")
 
 
 def _run_once(bench: str, exe: Path, env: dict[str, str]) -> dict[str, Any]:
@@ -433,26 +589,68 @@ def _run_once(bench: str, exe: Path, env: dict[str, str]) -> dict[str, Any]:
 
     _verify_output(bench, out)
 
-    m_el = re.search(r"\belapsed_ms=(\d+)\b", out)
-    if not m_el:
-        raise RuntimeError(f"Missing elapsed_ms in output of {exe}:\n{out}")
+    m_ms = re.search(r"\belapsed_ms=(\d+)\b", out)
+    m_us = re.search(r"\belapsed_us=(\d+)\b", out)
+    if not m_ms and not m_us:
+        raise RuntimeError(f"Missing elapsed_ms/elapsed_us in output of {exe}:\n{out}")
 
     rec: dict[str, Any] = {
-        "elapsed_ms": int(m_el.group(1)),
         "peak_rss_mib": round(rss_bytes / (1024.0 * 1024.0), 2),
     }
-    for key in ("scalar_ms", "simd_ms", "write_ms", "read_ms", "gc_cycles"):
+    if m_ms:
+        rec["elapsed_ms"] = int(m_ms.group(1))
+    else:
+        us = int(m_us.group(1))
+        rec["elapsed_us"] = us
+        rec["elapsed_ms"] = round(us / 1000.0, 3)
+    if m_us and "elapsed_us" not in rec:
+        rec["elapsed_us"] = int(m_us.group(1))
+
+    for key in (
+        "scalar_ms",
+        "simd_ms",
+        "write_ms",
+        "read_ms",
+        "worksteal_ms",
+        "chan_pingpong_ms",
+        "yield_storm_ms",
+        "bulk_ms",
+        "short_ms",
+        "str_ms",
+        "parse_giant_ms",
+        "stringify_giant_ms",
+        "parse_esc_ms",
+        "short_keys_ms",
+        "gc_cycles",
+    ):
         mk = re.search(rf"\b{key}=(\d+)\b", out)
         if mk:
             rec[key] = int(mk.group(1))
+    if bench == "crypto":
+        m_sha = re.search(r"sha256_32mib\s+ms=(\d+)", out)
+        m_a128 = re.search(r"aes128_gcm_32mib\s+seal_ms=(\d+).*?\bopen_ms=(\d+)", out)
+        m_a256 = re.search(r"aes256_gcm_32mib\s+seal_ms=(\d+).*?\bopen_ms=(\d+)", out)
+        m_cc = re.search(r"chacha20_poly1305_32mib\s+seal_ms=(\d+).*?\bopen_ms=(\d+)", out)
+        if m_sha:
+            rec["sha256_ms"] = int(m_sha.group(1))
+        if m_a128:
+            rec["aes128_ms"] = int(m_a128.group(1)) + int(m_a128.group(2))
+        if m_a256:
+            rec["aes256_ms"] = int(m_a256.group(1)) + int(m_a256.group(2))
+        if m_cc:
+            rec["chacha_ms"] = int(m_cc.group(1)) + int(m_cc.group(2))
     return rec
 
 
 def _format_cell(bench: str, runs: list[dict[str, Any]] | None) -> str:
     if not runs:
         return "—"
-    med_ms = int(round(statistics.median([r["elapsed_ms"] for r in runs])))
     med_rss = statistics.median([r["peak_rss_mib"] for r in runs])
+    if all("elapsed_us" in r for r in runs):
+        med_us = int(round(statistics.median([r["elapsed_us"] for r in runs])))
+        if med_us < 1000:
+            return f"{med_us} us / {med_rss:.1f} MiB"
+    med_ms = int(round(statistics.median([r["elapsed_ms"] for r in runs])))
     extra = ""
     if bench == "matmul" and all("scalar_ms" in r and "simd_ms" in r for r in runs):
         s_ms = int(round(statistics.median([r["scalar_ms"] for r in runs])))
@@ -497,28 +695,33 @@ def _render_markdown(
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Build, verify, and benchmark Lin / Cangjie / Go / Rust.")
+    p = argparse.ArgumentParser(
+        description="Build, verify, and benchmark Lin / Cangjie / Go / Rust / C# NativeAOT."
+    )
     p.add_argument("--lin", default=None, help="Path to lin compiler executable (default: $LIN_BIN or PATH)")
     p.add_argument("--lin-cpu", default="native", help="Lin --cpu profile (default: native, auto-fallbacks on older lin)")
     p.add_argument("--cjc", default=None, help="Path to cjc compiler executable (default: $CANGJIE_HOME/bin/cjc or PATH)")
     p.add_argument("--go", default=None, help="Path to go executable (default: PATH)")
     p.add_argument("--rustc", default=None, help="Path to rustc executable (default: PATH)")
+    p.add_argument("--cargo", default=None, help="Path to cargo executable (default: PATH or alongside rustc)")
+    p.add_argument("--dotnet", default=None, help="Path to dotnet SDK executable (default: PATH)")
+    p.add_argument("--dotnet-rid", default=None, help="Override .NET publish RID (default: auto-detected from dotnet --info)")
     p.add_argument(
         "--langs",
         default=None,
-        help="Comma-separated subset of languages (lin,lin_nogc,cangjie,go,rust)",
+        help="Comma-separated subset of languages (lin,lin_nogc,cangjie,go,rust,csharp_aot)",
     )
     p.add_argument(
         "--only",
         default=None,
-        help="Comma-separated subset of benchmarks (e.g. fib,sieve,matmul)",
+        help="Comma-separated subset of benchmarks (e.g. fib,sieve,matmul,json,crypto)",
     )
     p.add_argument("--runs", type=int, default=5, help="Measured interleaved rounds per benchmark (default: 5)")
     p.add_argument("--warmup", type=int, default=1, help="Warmup runs per binary before timing (default: 1)")
     p.add_argument(
         "--include-nogc",
         action="store_true",
-        help="Also run Lin @NoGc variants (fib_nogc, sieve_nogc, matmul_nogc, binary_trees_nogc)",
+        help="Also run all 7 Lin @NoGc variants (fib/sieve/matmul/binary_trees/fannkuch/nbody/chan_ring)",
     )
     p.add_argument(
         "--json",
@@ -583,7 +786,7 @@ def main(argv: list[str]) -> int:
                 src = _source_for(lang, bench)
                 if src is None:
                     continue
-                print(f"[build] {lang:8s} {bench} ...", flush=True)
+                print(f"[build] {lang:10s} {bench} ...", flush=True)
                 compiled[lang] = _build_binary(lang, bench, src, toolchains[lang], build_dir)
 
             results[bench] = {lang: [] for lang in compiled}

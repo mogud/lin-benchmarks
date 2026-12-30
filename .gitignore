@@ -1,6 +1,9 @@
 # Build artifacts & benchmark outputs
 build/
 out/
+bin/
+obj/
+target/
 *.exe
 *.out
 *.obj

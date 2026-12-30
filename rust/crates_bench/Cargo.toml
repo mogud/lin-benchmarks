@@ -1,0 +1,22 @@
+[package]
+name = "lin-benchmarks-rust-crates"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde_json = "1"
+sha2 = "0.10"
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
+
+[[bin]]
+name = "json"
+path = "../json.rs"
+
+[[bin]]
+name = "crypto"
+path = "../crypto.rs"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
