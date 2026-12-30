@@ -13,9 +13,41 @@ lin-benchmarks/
 ├── go/           # 15 core benchmarks (15 .go files + go.mod)
 ├── rust/         # 15 core benchmarks (13 std .rs + crates_bench for json/crypto)
 ├── csharp/       # 15 core benchmarks (15 standalone .NET 10 NativeAOT projects)
+├── results/      # Published benchmark result snapshots (JSON)
 └── scripts/
     └── run_benchmarks.py   # Cross-platform build, verify & interleaved timing harness
 ```
+
+## Latest Results
+
+Host: **Windows 11 AMD64**, `Intel(R) Core(TM) i5-14400 (10C/16T)`, `warmup = 1`, `runs = 5` interleaved medians (`elapsed_ms / Peak RSS`). Raw JSON snapshot: [`results/windows-amd64-latest.json`](results/windows-amd64-latest.json).
+
+- **`lin`** / **`lin_nogc`**: `lin 0.23.0-dev (x86_64-windows)` (`df044a4`, Stage2) — `--opt speed --cpu native`
+- **`cangjie`**: `Cangjie Compiler: 1.2.1 (cjnative)` — `-O2 --experimental --target-cpu native`
+- **`cjcj`**: `Cangjie Compiler: 0.0.8 (cjcj)` — `-O2 --experimental --target-cpu native`
+- **`go`**: `go1.27.3 windows/amd64` — `GOAMD64=v3`
+- **`rust`**: `rustc 1.99.0` — `-C opt-level=3 -C target-cpu=native -C codegen-units=1`
+- **`csharp_aot`**: `.NET 10.0.116 NativeAOT (win-x64)` — `PublishAot=true OptimizationPreference=Speed IlcInstructionSet=native`
+
+| Benchmark | `lin` (`df044a4`) | `lin_nogc` (`df044a4`) | `cangjie` (`1.2.1`) | `cjcj` (`0.0.8`) | `go` (`1.27.3`) | `rust` (`1.99.0`) | `csharp_aot` (`.NET 10`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `fib` | 238 ms / 6.5 MiB | **204 ms** / 6.5 MiB | 323 ms / 10.1 MiB | 261 ms / 9.2 MiB | 450 ms / 5.9 MiB | 206 ms / 4.3 MiB | 446 ms / 8.0 MiB |
+| `sieve` | 6 ms / 8.1 MiB | 5 ms / 7.6 MiB | 5 ms / 10.0 MiB | 8 ms / 8.6 MiB | 5 ms / 7.8 MiB | **3 ms** / 5.7 MiB | 5 ms / 9.8 MiB |
+| `matmul` | 9 ms (s=4/v=5) / 8.2 MiB | 9 ms (s=4/v=4) / 8.2 MiB | 10 ms (s=5/v=4) / 10.2 MiB | 5 ms (s=3/v=2) / 8.7 MiB | 18 ms (s=9/v=9) / 7.9 MiB | **3 ms** (s=1/v=2) / 5.9 MiB | 14 ms (s=12/v=2) / 10.0 MiB |
+| `binary_trees` | 181 ms / 17.0 MiB | **116 ms** / 9.7 MiB | 167 ms / 270.2 MiB | 139 ms / 192.7 MiB | 221 ms / 17.2 MiB | 541 ms / 12.1 MiB | 159 ms / 34.8 MiB |
+| `gc_churn` | 22 ms / 10.8 MiB | — | 16 ms / 65.5 MiB | 16 ms / 74.6 MiB | 22 ms / 11.9 MiB | 62 ms / 4.3 MiB | **12 ms** / 18.0 MiB |
+| `gc_graph` | 22 ms / 26.9 MiB | — | 14 ms / 40.2 MiB | **11 ms** / 35.4 MiB | 19 ms / 24.6 MiB | 25 ms / 14.6 MiB | 34 ms / 38.7 MiB |
+| `file_io` | 40 ms (w=21/r=19) / 6.7 MiB | — | 53 ms (w=21/r=32) / 10.1 MiB | 55 ms (w=22/r=32) / 9.3 MiB | 50 ms (w=20/r=29) / 6.1 MiB | **37 ms** (w=21/r=16) / 4.4 MiB | 55 ms (w=21/r=34) / 8.2 MiB |
+| `tcp_echo` | **494 ms** / 7.3 MiB | — | 802 ms / 9.7 MiB | N/A (`SocketException 22`) | 589 ms / 7.2 MiB | 624 ms / 5.0 MiB | 668 ms / 8.7 MiB |
+| `fannkuch` | 176 ms / 6.5 MiB | 166 ms / 6.5 MiB | 181 ms / 8.1 MiB | 174 ms / 6.7 MiB | 186 ms / 5.9 MiB | **160 ms** / 4.3 MiB | 169 ms / 8.0 MiB |
+| `nbody` | **201 ms** / 6.6 MiB | **193 ms** / 6.6 MiB | 228 ms / 8.1 MiB | 747 ms / 6.8 MiB | 339 ms / 5.8 MiB | 211 ms / 4.3 MiB | 231 ms / 7.9 MiB |
+| `chan_ring` | **10 ms** / 7.3 MiB | **761 us** / 6.5 MiB | 178 ms / 30.8 MiB | N/A (`timeout >45s`) | 26 ms / 6.9 MiB | 411 ms / 6.3 MiB | 29 ms / 8.3 MiB |
+| `sched_contention` | **36 ms** / 23.8 MiB | — | 257 ms / 177.3 MiB | 4158 ms / 108.4 MiB | 521 ms / 20.0 MiB | 3915 ms / 16.1 MiB | 434 ms / 18.9 MiB |
+| `map_str` | 65 ms / 31.3 MiB | — | 104 ms / 75.6 MiB | 80 ms / 76.7 MiB | **58 ms** / 22.8 MiB | 72 ms / 20.0 MiB | 65 ms / 46.8 MiB |
+| `json` | 37 ms / 22.2 MiB | — | 54 ms / 78.3 MiB | 35 ms / 47.0 MiB | 97 ms / 17.3 MiB | 36 ms / 12.6 MiB | **21 ms** / 15.9 MiB |
+| `crypto` | **103 ms** / 39.2 MiB | — | 1847 ms / 270.2 MiB | 5123 ms / 123.9 MiB | 160 ms / 39.5 MiB | 139 ms / 36.1 MiB | 177 ms / 40.7 MiB |
+
+> `lin` sub-timings (median): `sched_contention` `ws=15/pp=9/y=11`; `map_str` `bulk=49/short=6/str=9`; `json` `pg=12/sg=4/pe=4/sk=14`; `crypto` `sha256=17/aes128=25/aes256=28/chacha=31`. `cjcj` ran the identical `cangjie/*.cj` sources unmodified (13/15 passed; 2 failed as noted).
 
 ## Workloads & Checksum Contracts (15 Benchmarks)
 
