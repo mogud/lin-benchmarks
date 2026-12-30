@@ -385,8 +385,8 @@ def _verify_output(bench: str, out: str) -> None:
             raise RuntimeError(f"file_io checksum mismatch: {out.strip()}")
     elif bench == "tcp_echo":
         if not (
-            re.search(r"\btotal_bytes=4194304\b", out)
-            and re.search(r"\bserver_bytes=4194304\b", out)
+            re.search(r"\btotal_bytes=20480000\b", out)
+            and re.search(r"\bserver_bytes=20480000\b", out)
             and re.search(r"\bchecksum=2613977680\b", out)
         ):
             raise RuntimeError(f"tcp_echo checksum mismatch: {out.strip()}")

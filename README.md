@@ -27,7 +27,7 @@ lin-benchmarks/
 | `gc_churn` | `2,000,000` short-lived 32B object allocations with a 64-slot ring | `checksum=2001789982848` |
 | `gc_graph` | `200,000`-node live pointer graph + `500,000` temporary allocations | `graph_checksum=307162080`, `temp_checksum=125447649056`, `errors=0` |
 | `file_io` | Sequential `64 MiB` (`1024 x 64 KiB`) write + read in OS temp directory | `bytes=67108864`, `write_checksum=8556445696`, `read_checksum=8556445696` |
-| `tcp_echo` | Loopback TCP client/server echo (`4096 x 1 KiB` = `4 MiB`) | `total_bytes=4194304`, `server_bytes=4194304`, `checksum=2613977680` |
+| `tcp_echo` | Loopback TCP client/server echo (`20000 x 1 KiB` = `20,480,000 B`) | `total_bytes=20480000`, `server_bytes=20480000`, `checksum=2613977680` |
 
 > **Note on `lin_nogc`**: The four `*_nogc.lin` files (`fib_nogc`, `sieve_nogc`, `matmul_nogc`, `binary_trees_nogc`) measure Lin's explicit manual-memory / `@NoGc` profile alongside default GC mode. Pass `--include-nogc` to include them in the report.
 
